@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import "./style.css";
 
-const API = "http://127.0.0.1:8000";
+const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 const money = (n) =>
   new Intl.NumberFormat("en-IN", {
@@ -1047,7 +1047,7 @@ function DataExplorer({ rows, columns, fileName, onUpload, onReset }) {
         });
 
         const response = await fetch(
-          `http://127.0.0.1:8000/api/records?${params.toString()}`,
+          `${API}/api/records?${params.toString()}`,
           { signal: controller.signal }
         );
 

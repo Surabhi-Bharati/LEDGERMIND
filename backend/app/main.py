@@ -813,17 +813,14 @@ def home():
 # DEMO DATA
 # ============================================================
 
+
 @app.get("/api/demo")
 def demo():
-
-    if CURRENT_RESULT is not None:
-        return CURRENT_RESULT
-
     try:
+        # Always reload the original demo dataset
         return analyse(get_sample_data())
 
     except Exception as error:
-
         raise HTTPException(
             status_code=500,
             detail=f"Demo analysis failed: {str(error)}"

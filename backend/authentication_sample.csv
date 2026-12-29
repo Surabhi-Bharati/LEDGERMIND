@@ -1,0 +1,8 @@
+timestamp,user_id,ip_address,event_type
+2026-12-28T01:10:00Z,analyst_07,198.51.100.24,failed
+2026-12-28T01:11:00Z,analyst_07,198.51.100.24,failed
+2026-12-28T01:12:00Z,analyst_07,198.51.100.24,failed
+2026-12-28T01:13:00Z,analyst_07,198.51.100.24,failed
+2026-12-28T01:14:00Z,analyst_07,198.51.100.24,failed
+2026-12-28T01:16:00Z,analyst_07,198.51.100.24,success
+2026-12-28T10:00:00Z,analyst_12,203.0.113.8,success

@@ -11,7 +11,7 @@ import {
   CloudUpload, Database, FileSpreadsheet, Filter,
   Fingerprint, LayoutDashboard, Menu, RefreshCw, Search,
   Shield, ShieldAlert, ShieldCheck, Sparkles, Upload,
-  Users, Wallet, X
+  Users, Wallet, X, LogOut, UserCircle, AlertTriangle
 } from "lucide-react";
 import "./style.css";
 
@@ -35,6 +35,11 @@ const shortMoney = (n) => {
 
 function App() {
   const [page, setPage] = useState("landing");
+  const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authMode, setAuthMode] = useState("login");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
   const [nav, setNav] = useState("Overview");
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -49,7 +54,95 @@ function App() {
   const [statusFilter, setStatusFilter] = useState("All");
   const [fileName, setFileName] = useState("Sample financial records");
   const [mobile, setMobile] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [securityEvents, setSecurityEvents] = useState([]);
+  const [logoutConfirm, setLogoutConfirm] = useState(false);
   const fileRef = useRef(null);
+
+  useEffect(() => {
+    let active = true;
+    async function checkSession() {
+      try {
+        const response = await fetch(`${API}/api/auth/me`, { credentials: "include" });
+        if (response.ok) {
+          const payload = await response.json();
+          if (active) setUser(payload.user || payload);
+        } else if (response.status !== 401) {
+          throw new Error("Could not verify your session.");
+        }
+      } catch (err) {
+        if (active) setAuthError(err.message || "Could not connect to the server.");
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    }
+    checkSession();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setSecurityEvents([]);
+      return;
+    }
+    let active = true;
+    async function loadSecurityEvents() {
+      try {
+        const response = await fetch(`${API}/api/security/alerts`, { credentials: "include" });
+        if (!response.ok) return;
+        const payload = await response.json();
+        if (active) setSecurityEvents(payload.events || []);
+      } catch (err) {
+        console.warn("Could not load security alerts.", err);
+      }
+    }
+    loadSecurityEvents();
+    const refresh = window.setInterval(loadSecurityEvents, 15000);
+    return () => { active = false; window.clearInterval(refresh); };
+  }, [user?.id]);
+
+  async function submitAuth({ name, email, password }) {
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const isRegister = authMode === "register";
+      const response = await fetch(`${API}/api/auth/${isRegister ? "register" : "login"}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(isRegister ? { name, email, password } : { email, password })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.detail || "Authentication failed.");
+      const meResponse = await fetch(`${API}/api/auth/me`, { credentials: "include" });
+      if (!meResponse.ok) throw new Error("Signed in, but could not load your account.");
+      const me = await meResponse.json();
+      setUser(me.user || me);
+      setData(null);
+      setSelected(null);
+      setInvestigationDetail(null);
+      setPage("app");
+      setAuthError("");
+    } catch (err) {
+      setAuthError(err.message || "Could not authenticate.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function logout() {
+    try {
+      await fetch(`${API}/api/auth/logout`, { method: "POST", credentials: "include" });
+    } finally {
+      setUser(null);
+      setData(null);
+      setSelected(null);
+      setInvestigationDetail(null);
+      setPage("landing");
+      setAuthMode("login");
+      setError("");
+    }
+  }
 
   useEffect(() => {
     if (!selected?.id) {
@@ -64,7 +157,7 @@ function App() {
       try {
         const response = await fetch(
           `${API}/api/findings/${encodeURIComponent(selected.id)}`,
-          { signal: controller.signal }
+          { signal: controller.signal, credentials: "include" }
         );
         if (!response.ok) throw new Error("Could not load investigation details.");
         const detail = await response.json();
@@ -80,29 +173,74 @@ function App() {
     return () => controller.abort();
   }, [selected?.id]);
 
-  async function loadDemo() {
-    setLoading(true);
-    setError("");
+  async function loadCurrentDataset() {
+  setLoading(true);
+  setError("");
 
-    try {
-      const response = await fetch(`${API}/api/demo`);
-      if (!response.ok) throw new Error("Backend did not respond");
+  try {
+    const response = await fetch(`${API}/api/current`, { credentials: "include" });
 
-      setData(await response.json());
-      setFileName("Sample financial records");
-    } catch {
-      setError(
-        "Could not connect to LEDGERMIND backend. Check that FastAPI is running."
-      );
-    } finally {
-      setLoading(false);
+    if (response.status === 404) {
+      setData(null);
+      setFileName("No dataset uploaded");
+      return;
     }
+    if (response.status === 401) {
+      setUser(null);
+      setPage("auth");
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error("Could not restore your previous dataset.");
+    }
+
+    const result = await response.json();
+
+    setData(result);
+    setFileName(result.file_name || "Previously uploaded dataset");
+    localStorage.setItem("ledgermind_workspace", "true");
+  } catch (err) {
+    setError(
+      err.message ||
+      "Could not connect to LEDGERMIND backend."
+    );
+  } finally {
+    setLoading(false);
   }
+}
 
-  useEffect(() => {
-    if (page === "app" && !data) loadDemo();
-  }, [page]);
+async function loadDemo() {
+  setLoading(true);
+  setError("");
 
+  try {
+    const response = await fetch(`${API}/api/demo`, { credentials: "include" });
+
+    if (!response.ok) {
+      throw new Error("Could not load demo dataset.");
+    }
+
+    const result = await response.json();
+
+    setData(result);
+    setFileName("Sample financial records");
+
+  } catch (err) {
+    setError(
+      err.message ||
+      "Could not connect to LEDGERMIND backend."
+    );
+  } finally {
+    setLoading(false);
+  }
+}
+
+useEffect(() => {
+  if (page === "app" && !data) {
+    loadCurrentDataset();
+  }
+}, [page]);
   async function upload(file) {
     if (!file) return;
 
@@ -115,6 +253,7 @@ function App() {
 
       const response = await fetch(`${API}/api/analyse`, {
         method: "POST",
+        credentials: "include",
         body: form
       });
 
@@ -127,6 +266,8 @@ function App() {
       setData(body);
       setFileName(file.name);
       setNav("Overview");
+
+
       setPage("app");
     } catch (e) {
       setError(e.message);
@@ -142,22 +283,35 @@ function App() {
         `${API}/api/findings/${encodeURIComponent(finding.id)}/status`,
         {
           method: "PATCH",
+          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ status })
         }
       );
 
-      if (!response.ok) throw new Error();
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.detail || "Status update failed.");
+      }
 
+      const payload = await response.json();
+      const confirmedStatus = payload.status || status;
+      const updatedFinding = { ...finding, status: confirmedStatus };
+
+      // Keep every visible copy of this finding in sync.
       setData((old) => ({
         ...old,
-        findings: old.findings.map((item) =>
-          item.id === finding.id ? { ...item, status } : item
+        findings: (old.findings || []).map((item) =>
+          item.id === finding.id ? { ...item, status: confirmedStatus } : item
         )
       }));
 
-      setSelected({ ...finding, status });
-      setInvestigationDetail((old) => old ? ({ ...old, finding: { ...old.finding, status } }) : old);
+      setSelected((old) => old?.id === finding.id
+        ? { ...old, status: confirmedStatus }
+        : old);
+      setInvestigationDetail((old) => old
+        ? { ...old, finding: { ...old.finding, status: confirmedStatus } }
+        : old);
     } catch {
       setError("Could not update review status.");
     }
@@ -173,6 +327,7 @@ function App() {
         `${API}/api/findings/${encodeURIComponent(selected.id)}/notes`,
         {
           method: "POST",
+          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ note: noteDraft })
         }
@@ -193,6 +348,11 @@ function App() {
   }
 
   const findings = data?.findings || [];
+  const activeAlerts = findings
+    .filter((f) => ["Critical", "High"].includes(f.risk_level || f.severity) && !["Resolved", "False Positive"].includes(f.status || "Open"))
+    .sort((a, b) => (b.risk_score ?? 0) - (a.risk_score ?? 0));
+  const securityAlerts = securityEvents.filter((event) => ["login_failed", "login_blocked"].includes(event.event_type));
+  const totalAlertCount = activeAlerts.length + securityAlerts.length;
   const rows = data?.data_preview || [];
 
   const filtered = useMemo(
@@ -219,12 +379,27 @@ function App() {
     transactionCount: v.transaction_count ?? 0
   }));
 
-  const uploadButton = () => fileRef.current?.click();
+  const uploadButton = () => {
+    if (!user) {
+      setAuthMode("login");
+      setPage("auth");
+      return;
+    }
+    fileRef.current?.click();
+  };
 
-  if (page === "landing") {
+  if (!authReady) {
+    return <div className="loading-state"><span className="spinner" /> Connecting to LEDGERMIND…</div>;
+  }
+
+  if (!user && page === "auth") {
+    return <AuthScreen mode={authMode} setMode={setAuthMode} onSubmit={submitAuth} busy={authBusy} error={authError} onBack={() => setPage("landing")} />;
+  }
+
+  if (!user || page === "landing") {
     return (
       <Landing
-        onLaunch={() => setPage("app")}
+        onLaunch={() => setPage(user ? "app" : "auth")}
         onUpload={uploadButton}
         fileRef={fileRef}
         upload={upload}
@@ -262,7 +437,8 @@ function App() {
           ["Overview", LayoutDashboard],
           ["Data explorer", Database],
           ["Investigations", ShieldAlert],
-          ["Vendors", Users]
+          ["Vendors", Users],
+          ["My Profile", UserCircle]
         ].map(([name, Icon]) => (
           <button
             key={name}
@@ -311,10 +487,32 @@ function App() {
             <span className="env-chip">
               <span /> SYNTHETIC DEMO
             </span>
-            <button className="round-icon">
-              <Bell size={17} />
+            <div className="alert-anchor">
+              <button className="round-icon alert-trigger" aria-label="Open alerts" onClick={() => setAlertsOpen((v) => !v)}>
+                <Bell size={17} />
+                {totalAlertCount > 0 && <span className="alert-count">{totalAlertCount > 9 ? "9+" : totalAlertCount}</span>}
+              </button>
+              {alertsOpen && <div className="alert-panel">
+                <div className="alert-panel-head"><div><b>Alert centre</b><small>{activeAlerts.length} financial · {securityAlerts.length} security signals</small></div><button className="plain-icon" onClick={() => setAlertsOpen(false)} aria-label="Close alerts"><X size={16}/></button></div>
+                {securityAlerts.slice(0, 6).map((event) => <div className="alert-item security-alert-item" key={`security-${event.id}`}>
+                  <span className={`alert-mark ${(event.severity || "medium").toLowerCase()}`}><ShieldAlert size={15}/></span>
+                  <span className="alert-copy"><b>{event.event_type === "login_blocked" ? "Login temporarily blocked" : "Unsuccessful login attempt"}</b><small>{event.details} · {event.created_at ? new Date(event.created_at).toLocaleString() : ""}</small></span>
+                  <strong>{event.severity}</strong>
+                </div>)}
+                {activeAlerts.slice(0, 6).map((alert) => <button className="alert-item" key={`financial-${alert.id}`} onClick={() => { setSelected(alert); setAlertsOpen(false); }}>
+                  <span className={`alert-mark ${(alert.risk_level || alert.severity || "high").toLowerCase()}`}><AlertTriangle size={15}/></span>
+                  <span className="alert-copy"><b>{alert.title || "Risk finding"}</b><small>{alert.vendor_id || "Financial signal"} · {alert.status || "Open"}</small></span>
+                  <strong>{alert.risk_score ?? "—"}</strong>
+                </button>)}
+                {!totalAlertCount && <div className="alerts-empty"><ShieldCheck size={22}/><b>No active high-priority alerts</b><small>Security events appear after failed login attempts.</small></div>}
+                <div className="alert-panel-foot">Security alerts track sign-in events. Financial alerts are generated from analysed records.</div>
+              </div>}
+            </div>
+            <button className="profile-shortcut" onClick={() => setNav("My Profile")} title="Open profile">
+              <span className="user-avatar">{(user?.name || user?.email || "U").slice(0, 2).toUpperCase()}</span>
+              <span className="profile-shortcut-label">{user?.name || "Account"}</span>
             </button>
-            <div className="user-avatar">AV</div>
+            <button className="logout-button" onClick={() => setLogoutConfirm(true)}><LogOut size={15}/> Logout</button>
           </div>
         </header>
 
@@ -334,6 +532,8 @@ function App() {
               <span className="spinner" />
               Preparing financial workspace…
             </div>
+          ) : !data && nav === "My Profile" ? (
+            <ProfileDashboard user={user} data={data} findings={findings} fileName={fileName} onLogout={() => setLogoutConfirm(true)} />
           ) : !data ? (
             <div className="empty-state">
               <Database size={28} />
@@ -345,6 +545,7 @@ function App() {
             </div>
           ) : (
             <>
+              {nav === "My Profile" && <ProfileDashboard user={user} data={data} findings={findings} fileName={fileName} onLogout={() => setLogoutConfirm(true)} />}
               {nav === "Overview" && (
                 <Overview
                   data={data}
@@ -404,6 +605,15 @@ function App() {
           Analysing financial records…
         </div>
       )}
+
+      {logoutConfirm && <div className="modal-backdrop logout-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setLogoutConfirm(false); }}>
+        <section className="logout-dialog">
+          <div className="logout-dialog-icon"><LogOut size={20}/></div>
+          <h2>Log out of LEDGERMIND?</h2>
+          <p>Your session will end. Your saved workspace data will remain in your account.</p>
+          <div className="logout-actions"><button className="secondary-btn" onClick={() => setLogoutConfirm(false)}>Stay signed in</button><button className="danger-btn" onClick={logout}><LogOut size={15}/> Log out</button></div>
+        </section>
+      </div>}
 
       {selected && (
         <div
@@ -818,6 +1028,62 @@ function Landing({ onLaunch, onUpload, fileRef, upload, busy, error }) {
   );
 }
 
+
+function AuthScreen({ mode, setMode, onSubmit, busy, error, onBack }) {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+
+  function handleSubmit(event) {
+    event.preventDefault();
+    onSubmit({ name: name.trim(), email: email.trim(), password });
+  }
+
+  return (
+    <div className="landing" style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 24 }}>
+      <section className="surface-panel" style={{ width: "min(100%, 440px)", padding: 30 }}>
+        <button className="brand" type="button" onClick={onBack} style={{ marginBottom: 28 }}>
+          <span className="brand-symbol"><Fingerprint size={23} /></span>
+          <span><b>LEDGERMIND</b><small>FINANCIAL INTELLIGENCE</small></span>
+        </button>
+        <div className="kicker">PRIVATE FINANCIAL WORKSPACE</div>
+        <h1 style={{ margin: "10px 0" }}>{mode === "register" ? "Create your account" : "Welcome back"}</h1>
+        <p style={{ color: "#91a0b5", marginBottom: 24 }}>
+          {mode === "register" ? "Create an account to keep your datasets and investigations private." : "Sign in to access your saved financial workspace."}
+        </p>
+        <form onSubmit={handleSubmit} style={{ display: "grid", gap: 14 }}>
+          {mode === "register" && (
+            <label style={{ display: "grid", gap: 7 }}>
+              <span>Full name</span>
+              <input required autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" />
+            </label>
+          )}
+          <label style={{ display: "grid", gap: 7 }}>
+            <span>Email address</span>
+            <input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
+          </label>
+          <label style={{ display: "grid", gap: 7 }}>
+            <span>Password</span>
+            <input required type="password" minLength={8} autoComplete={mode === "register" ? "new-password" : "current-password"} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="At least 8 characters" />
+          </label>
+          {error && <div className="error-banner">{error}</div>}
+          <button className="primary-btn" type="submit" disabled={busy}>
+            {busy ? "Please wait…" : mode === "register" ? "Create account" : "Sign in"}
+            {!busy && <ArrowRight size={16} />}
+          </button>
+        </form>
+        <p style={{ marginTop: 20, color: "#91a0b5" }}>
+          {mode === "register" ? "Already have an account?" : "New to LEDGERMIND?"}{" "}
+          <button type="button" className="text-action" onClick={() => setMode(mode === "register" ? "login" : "register")}>
+            {mode === "register" ? "Sign in" : "Create an account"}
+          </button>
+        </p>
+        <button type="button" className="text-action" onClick={onBack}>Back to home</button>
+      </section>
+    </div>
+  );
+}
+
 function Feature({ icon: Icon, n, title, desc }) {
   return (
     <article className="feature-card">
@@ -1012,6 +1278,7 @@ function FindingRow({ f, onReview }) {
         <small>{f.vendor_id} · {f.type.replaceAll("_", " ")} · Priority #{f.priority_rank ?? "—"}</small>
       </div>
       <span className={`priority ${(f.risk_level || f.severity || "Low").toLowerCase()}`}>{f.risk_level || f.severity || "Unrated"}</span>
+      <span className={`review-status status-${(f.status || "Open").toLowerCase().replaceAll(" ", "-")}`}>{f.status || "Open"}</span>
       <span className="finding-score" style={{ minWidth: 76, textAlign: "center", fontWeight: 700, color: f.risk_score >= 85 ? "#e87979" : f.risk_score >= 65 ? "#e9a35b" : f.risk_score >= 40 ? "#d7c06b" : "#65b99a" }}>{f.risk_score ?? "—"}<small style={{ color: "#8593a8", fontWeight: 500 }}>/100</small></span>
       <strong className="finding-amount">{money(f.amount_at_risk)}</strong>
       <button className="row-action" onClick={() => onReview(f)}>
@@ -1048,7 +1315,7 @@ function DataExplorer({ rows, columns, fileName, onUpload, onReset }) {
 
         const response = await fetch(
           `${API}/api/records?${params.toString()}`,
-          { signal: controller.signal }
+          { signal: controller.signal, credentials: "include" }
         );
 
         if (!response.ok) {
@@ -1333,6 +1600,22 @@ function Vendors({ vendors, findings }) {
       {!vendors.length && <div className="empty-state">No vendor records available.</div>}
     </>
   );
+}
+
+function ProfileDashboard({ user, data, findings, fileName, onLogout }) {
+  const critical = findings.filter((f) => (f.risk_level || f.severity) === "Critical").length;
+  const high = findings.filter((f) => (f.risk_level || f.severity) === "High").length;
+  const resolved = findings.filter((f) => ["Resolved", "False Positive"].includes(f.status)).length;
+  const initials = (user?.name || user?.email || "U").trim().slice(0, 2).toUpperCase();
+  return <div className="profile-page">
+    <div className="profile-heading"><div><div className="kicker">ACCOUNT & WORKSPACE</div><h1>My profile</h1><p>Manage your account identity and review your LEDGERMIND workspace activity.</p></div><button className="danger-outline-btn" onClick={onLogout}><LogOut size={15}/> Log out</button></div>
+    <section className="profile-hero"><div className="profile-large-avatar">{initials}</div><div className="profile-identity"><h2>{user?.name || "LEDGERMIND User"}</h2><p>{user?.email || "Email not available"}</p><span className="account-active"><i/> Account signed in</span></div><div className="profile-account-tag">PERSONAL ACCOUNT</div></section>
+    <div className="profile-grid">
+      <section className="profile-card"><div className="profile-card-title"><UserCircle size={18}/><h3>Account details</h3></div><div className="profile-detail-row"><span>Full name</span><b>{user?.name || "Not provided"}</b></div><div className="profile-detail-row"><span>Email address</span><b>{user?.email || "Not available"}</b></div><div className="profile-detail-row"><span>Account ID</span><b>{user?.id ?? "—"}</b></div><div className="profile-detail-row"><span>Authentication</span><b>Secure session</b></div></section>
+      <section className="profile-card"><div className="profile-card-title"><Database size={18}/><h3>Workspace overview</h3></div><div className="profile-detail-row"><span>Current dataset</span><b>{data ? fileName : "No dataset loaded"}</b></div><div className="profile-detail-row"><span>Transactions analysed</span><b>{data?.total_transactions ?? data?.total_records ?? "—"}</b></div><div className="profile-detail-row"><span>Vendors detected</span><b>{data?.vendors?.length ?? "—"}</b></div><div className="profile-detail-row"><span>Findings generated</span><b>{findings.length}</b></div></section>
+    </div>
+    <section className="profile-card profile-stats-card"><div className="profile-card-title"><ShieldAlert size={18}/><h3>Investigation summary</h3></div><div className="profile-stat-grid"><div><strong>{critical}</strong><span>Critical signals</span></div><div><strong>{high}</strong><span>High-risk signals</span></div><div><strong>{resolved}</strong><span>Closed / resolved</span></div><div><strong>{findings.length - resolved}</strong><span>Awaiting review</span></div></div><p className="profile-note">Risk findings are screening signals for human review, not confirmed fraud determinations.</p></section>
+  </div>;
 }
 
 createRoot(document.getElementById("root")).render(<App />);

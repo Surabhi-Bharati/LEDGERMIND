@@ -2,19 +2,38 @@
 import io
 import json
 import sqlite3
+import secrets
+import hashlib
+import os
+
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 import pandas as pd
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    Depends
+)
+
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from pwdlib import PasswordHash
 
 from app.detection import run_detection, normalise_invoice
 from app.risk_scoring import apply_risk_scores
 from app.ml_detection import detect_ml_anomalies
+from app.cyber_detection import detect_authentication_risks
+
 
 
 # ============================================================
@@ -25,7 +44,18 @@ APP_VERSION = "0.7.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "ledgermind.db"
+# ============================================================
+# AUTHENTICATION CONFIGURATION
+# ============================================================
 
+password_hash = PasswordHash.recommended()
+
+SESSION_COOKIE_NAME = "ledgermind_session"
+SESSION_DURATION_DAYS = 7
+
+# Local development uses HTTP.
+# Production must set COOKIE_SECURE=true.
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 app = FastAPI(
     title="LEDGERMIND API",
     description="AI-Powered Financial Fraud Detection and Investigation Platform",
@@ -80,7 +110,67 @@ def init_database():
                 state_value TEXT NOT NULL
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+                    ON DELETE CASCADE
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+            ON sessions(user_id)
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS security_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                email TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                details TEXT NOT NULL,
+                ip_address TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_security_events_email_time
+            ON security_events(email, created_at)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_security_events_user_time
+            ON security_events(user_id, created_at)
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS user_workspaces (
+                user_id INTEGER PRIMARY KEY,
+                dataset_json TEXT,
+                findings_json TEXT NOT NULL DEFAULT '[]',
+                result_json TEXT,
+                reviews_json TEXT NOT NULL DEFAULT '{}',
+                investigation_logs_json TEXT NOT NULL DEFAULT '{}',
+                file_name TEXT,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+                    ON DELETE CASCADE
+            )
+        """)
 
 def save_state(key: str, value):
     """Save application state to SQLite."""
@@ -120,8 +210,436 @@ def load_state(key: str):
 
     except (TypeError, json.JSONDecodeError):
         return None
+# ============================================================
+# AUTHENTICATION FUNCTIONS
+# ============================================================
+
+def hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def create_session(user_id: int) -> str:
+    token = secrets.token_urlsafe(48)
+    token_hash = hash_session_token(token)
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(days=SESSION_DURATION_DAYS)
+
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO sessions (
+                token_hash,
+                user_id,
+                expires_at,
+                created_at
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                token_hash,
+                user_id,
+                expires_at.isoformat(),
+                now.isoformat()
+            )
+        )
+
+    return token
+
+
+def get_current_user(request: Request):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in to continue."
+        )
+
+    token_hash = hash_session_token(token)
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT users.id, users.name, users.email, sessions.expires_at
+            FROM sessions
+            JOIN users ON users.id = sessions.user_id
+            WHERE sessions.token_hash = ?
+            """,
+            (token_hash,)
+        ).fetchone()
+
+        if row is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid session."
+            )
+
+        try:
+            expiry = datetime.fromisoformat(row[3])
+
+            if expiry <= datetime.now(timezone.utc):
+                connection.execute(
+                    "DELETE FROM sessions WHERE token_hash = ?",
+                    (token_hash,)
+                )
+
+                raise HTTPException(
+                    status_code=401,
+                    detail="Session expired. Please log in again."
+                )
+
+        except ValueError:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid session expiry."
+            )
+
+    return {
+        "id": row[0],
+        "name": row[1],
+        "email": row[2]
+    }
+
+
+def set_session_cookie(response: Response, token: str):
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=SESSION_DURATION_DAYS * 24 * 60 * 60,
+        path="/"
+    )
+# ============================================================
+# AUTHENTICATION MODELS
+# ============================================================
+
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+# ============================================================
+# AUTHENTICATION API
+# ============================================================
+
+@app.post("/api/auth/register")
+def register_user(payload: RegisterRequest, response: Response):
+
+    name = payload.name.strip()
+    email = payload.email.strip().lower()
+
+    if not name:
+        raise HTTPException(
+            status_code=400,
+            detail="Name cannot be empty."
+        )
+
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid email address."
+        )
+
+    hashed_password = password_hash.hash(payload.password)
+
+    try:
+        with get_connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO users (
+                    name,
+                    email,
+                    password_hash,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    name,
+                    email,
+                    hashed_password,
+                    datetime.now(timezone.utc).isoformat()
+                )
+            )
+
+            user_id = cursor.lastrowid
+
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists."
+        )
+
+    token = create_session(user_id)
+    set_session_cookie(response, token)
+
+    return {
+        "message": "Account created successfully.",
+        "user": {
+            "id": user_id,
+            "name": name,
+            "email": email
+        }
+    }
+
+
+@app.post("/api/auth/login")
+def login_user(payload: LoginRequest, request: Request, response: Response):
+    email = payload.email.strip().lower()
+    now = datetime.now(timezone.utc)
+    window_start = (now - timedelta(minutes=15)).isoformat()
+    client_ip = request.client.host if request.client else "unknown"
+    failure_message = None
+    user = None
+
+    with get_connection() as connection:
+        user = connection.execute(
+            """
+            SELECT id, name, email, password_hash
+            FROM users
+            WHERE email = ?
+            """,
+            (email,)
+        ).fetchone()
+
+        recent_failures = connection.execute(
+            """
+            SELECT COUNT(*) FROM security_events
+            WHERE email = ? AND event_type = 'login_failed'
+              AND created_at >= ?
+            """,
+            (email, window_start)
+        ).fetchone()[0]
+
+        if recent_failures >= 5:
+            connection.execute(
+                """
+                INSERT INTO security_events
+                (user_id, email, event_type, severity, details, ip_address, created_at)
+                VALUES (?, ?, 'login_blocked', 'Critical', ?, ?, ?)
+                """,
+                (user[0] if user else None, email,
+                 'Login temporarily blocked after repeated failed attempts. Try again after 15 minutes.',
+                 client_ip, now.isoformat())
+            )
+            failure_message = "Too many unsuccessful login attempts. Please try again in 15 minutes."
+        else:
+            valid_password = user is not None and password_hash.verify(
+                payload.password, user[3]
+            )
+            if not valid_password:
+                failure_number = recent_failures + 1
+                severity = "Critical" if failure_number >= 5 else "High" if failure_number >= 3 else "Medium"
+                details = f"Unsuccessful login attempt {failure_number} within the last 15 minutes."
+                connection.execute(
+                    """
+                    INSERT INTO security_events
+                    (user_id, email, event_type, severity, details, ip_address, created_at)
+                    VALUES (?, ?, 'login_failed', ?, ?, ?, ?)
+                    """,
+                    (user[0] if user else None, email, severity, details,
+                     client_ip, now.isoformat())
+                )
+                failure_message = "Incorrect email or password."
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO security_events
+                    (user_id, email, event_type, severity, details, ip_address, created_at)
+                    VALUES (?, ?, 'login_success', 'Info', 'Successful login.', ?, ?)
+                    """,
+                    (user[0], email, client_ip, now.isoformat())
+                )
+
+    # Raise only after the transaction commits, otherwise SQLite rolls back the event.
+    if failure_message:
+        status_code = 429 if recent_failures >= 5 else 401
+        raise HTTPException(status_code=status_code, detail=failure_message)
+
+    token = create_session(user[0])
+    set_session_cookie(response, token)
+    return {
+        "message": "Login successful.",
+        "user": {"id": user[0], "name": user[1], "email": user[2]}
+    }
+
+
+@app.get("/api/auth/me")
+def get_logged_in_user(
+    current_user: dict = Depends(get_current_user)
+):
+    return {
+        "authenticated": True,
+        "user": current_user
+    }
+
+
+@app.get("/api/security/alerts")
+def get_security_alerts(current_user: dict = Depends(get_current_user)):
+    """Return recent authentication security events for the signed-in account."""
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, event_type, severity, details, ip_address, created_at
+            FROM security_events
+            WHERE user_id = ? OR email = ?
+            ORDER BY id DESC
+            LIMIT 50
+            """,
+            (current_user["id"], current_user["email"])
+        ).fetchall()
+
+    events = [
+        {
+            "id": row[0],
+            "event_type": row[1],
+            "severity": row[2],
+            "details": row[3],
+            "ip_address": row[4],
+            "created_at": row[5]
+        }
+        for row in rows
+    ]
+    return {"events": events, "count": len(events)}
+
+
+@app.post("/api/auth/logout")
+def logout_user(
+    request: Request,
+    response: Response
+):
+
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+
+    if token:
+        with get_connection() as connection:
+            connection.execute(
+                "DELETE FROM sessions WHERE token_hash = ?",
+                (hash_session_token(token),)
+            )
+
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax"
+    )
+
+    return {"message": "Logged out successfully."}
+# ============================================================
+# USER WORKSPACE STORAGE
+# ============================================================
+
+def load_user_workspace(user_id: int):
+    """Load only the workspace belonging to the authenticated user."""
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT dataset_json,
+                   findings_json,
+                   result_json,
+                   reviews_json,
+                   investigation_logs_json,
+                   file_name
+            FROM user_workspaces
+            WHERE user_id = ?
+            """,
+            (user_id,)
+        ).fetchone()
+
+    if row is None:
+        return {
+            "dataset": None,
+            "findings": [],
+            "result": None,
+            "reviews": {},
+            "investigation_logs": {},
+            "file_name": None
+        }
+
+    dataset = None
+
+    if row[0]:
+        try:
+            dataset = pd.read_json(
+                io.StringIO(row[0]),
+                orient="records"
+            )
+        except Exception as error:
+            print("Workspace dataset restore error:", error)
+
+    return {
+        "dataset": dataset,
+        "findings": json.loads(row[1] or "[]"),
+        "result": json.loads(row[2]) if row[2] else None,
+        "reviews": json.loads(row[3] or "{}"),
+        "investigation_logs": json.loads(row[4] or "{}"),
+        "file_name": row[5]
+    }
+
+
+def save_user_workspace(user_id: int, workspace: dict):
+    """Save workspace data under its owner's user ID."""
+
+    dataset = workspace.get("dataset")
+
+    dataset_json = None
+
+    if dataset is not None:
+        dataset_json = dataset.to_json(
+            orient="records",
+            date_format="iso"
+        )
+
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_workspaces (
+                user_id,
+                dataset_json,
+                findings_json,
+                result_json,
+                reviews_json,
+                investigation_logs_json,
+                file_name,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+
+            ON CONFLICT(user_id) DO UPDATE SET
+                dataset_json = excluded.dataset_json,
+                findings_json = excluded.findings_json,
+                result_json = excluded.result_json,
+                reviews_json = excluded.reviews_json,
+                investigation_logs_json = excluded.investigation_logs_json,
+                file_name = excluded.file_name,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                dataset_json,
+                json.dumps(workspace.get("findings", []), default=str),
+                json.dumps(workspace.get("result"), default=str),
+                json.dumps(workspace.get("reviews", {}), default=str),
+                json.dumps(
+                    workspace.get("investigation_logs", {}),
+                    default=str
+                ),
+                workspace.get("file_name"),
+                datetime.now(timezone.utc).isoformat()
+            )
+        )
 def persist_application_state():
     """Persist the active dataset, findings and reviews."""
 
@@ -370,25 +888,13 @@ def normalize_columns(dataframe):
     return dataframe
 
 
-def get_review_status(finding_id):
-
-    return reviews.get(finding_id, "Open")
-
-
-def apply_review_statuses(findings):
-
+def apply_review_statuses(findings, review_map=None):
+    review_map = review_map or {}
     updated = []
-
     for finding in findings:
-
         item = finding.copy()
-
-        item["status"] = get_review_status(
-            item["id"]
-        )
-
+        item["status"] = review_map.get(item["id"], "Open")
         updated.append(item)
-
     return updated
 
 
@@ -396,11 +902,7 @@ def apply_review_statuses(findings):
 # MAIN ANALYSIS ENGINE
 # ============================================================
 
-def analyse(dataframe: pd.DataFrame):
-
-    global CURRENT_DATA
-    global CURRENT_FINDINGS
-    global CURRENT_RESULT
+def analyse(dataframe: pd.DataFrame, review_map=None):
 
     if dataframe is None or dataframe.empty:
         raise ValueError("The uploaded dataset is empty.")
@@ -512,11 +1014,9 @@ def analyse(dataframe: pd.DataFrame):
     )
 
     findings = apply_review_statuses(
-        scored_findings
+        scored_findings,
+        review_map
     )
-
-    CURRENT_DATA = data.copy()
-    CURRENT_FINDINGS = findings
 
     # --------------------------------------------------------
     # Transaction statistics
@@ -716,20 +1216,16 @@ def analyse(dataframe: pd.DataFrame):
         "risk_breakdown": risk_breakdown
     }
 
-    CURRENT_RESULT = result
-
-    persist_application_state()
-
-    return result
+    return data, findings, result
 
 
 # ============================================================
-# INVESTIGATION INTELLIGENCE HELPERS
+# USER-SCOPED INVESTIGATION HELPERS
 # ============================================================
 
-def get_finding_or_404(finding_id: str):
+def get_finding_or_404(workspace: dict, finding_id: str):
     finding = next(
-        (item for item in CURRENT_FINDINGS if item.get("id") == finding_id),
+        (item for item in workspace["findings"] if item.get("id") == finding_id),
         None
     )
     if finding is None:
@@ -737,19 +1233,19 @@ def get_finding_or_404(finding_id: str):
     return finding
 
 
-def build_investigation_detail(finding_id: str):
-    finding = get_finding_or_404(finding_id)
+def build_investigation_detail(workspace: dict, finding_id: str):
+    finding = get_finding_or_404(workspace, finding_id)
     payment_ids = {str(value) for value in finding.get("payment_ids", [])}
     vendor_id = str(finding.get("vendor_id", "")).strip().upper()
-
     related_transactions = []
-    if CURRENT_DATA is not None and not CURRENT_DATA.empty:
-        data = CURRENT_DATA.copy()
-        if "payment_id" in data.columns:
-            payment_mask = data["payment_id"].astype(str).isin(payment_ids)
-        else:
-            payment_mask = pd.Series(False, index=data.index)
+    data = workspace.get("dataset")
 
+    if data is not None and not data.empty:
+        payment_mask = (
+            data["payment_id"].astype(str).isin(payment_ids)
+            if "payment_id" in data.columns
+            else pd.Series(False, index=data.index)
+        )
         if "vendor_id_clean" in data.columns:
             vendor_mask = data["vendor_id_clean"].astype(str).str.upper().eq(vendor_id)
         elif "vendor_id" in data.columns:
@@ -757,8 +1253,7 @@ def build_investigation_detail(finding_id: str):
         else:
             vendor_mask = pd.Series(False, index=data.index)
 
-        related = data[payment_mask | vendor_mask].copy()
-        related_transactions = safe_records(related.head(50))
+        related_transactions = safe_records(data[payment_mask | vendor_mask].head(50))
 
     related_findings = [
         {
@@ -770,7 +1265,7 @@ def build_investigation_detail(finding_id: str):
             "status": item.get("status"),
             "payment_ids": item.get("payment_ids", [])
         }
-        for item in CURRENT_FINDINGS
+        for item in workspace["findings"]
         if item.get("id") != finding_id
         and str(item.get("vendor_id", "")).strip().upper() == vendor_id
     ]
@@ -779,12 +1274,12 @@ def build_investigation_detail(finding_id: str):
         "finding": finding,
         "related_transactions": related_transactions,
         "related_findings": related_findings,
-        "history": investigation_logs.get(finding_id, [])
+        "history": workspace["investigation_logs"].get(finding_id, [])
     }
 
 
-def append_investigation_event(finding_id: str, event_type: str, detail: str):
-    events = investigation_logs.setdefault(finding_id, [])
+def append_investigation_event(workspace: dict, finding_id: str, event_type: str, detail: str):
+    events = workspace["investigation_logs"].setdefault(finding_id, [])
     events.append({
         "event_type": event_type,
         "detail": detail,
@@ -810,170 +1305,103 @@ def home():
 
 
 # ============================================================
-# DEMO DATA
+# USER-SCOPED WORKSPACE API
 # ============================================================
+
+def require_workspace(user: dict):
+    workspace = load_user_workspace(user["id"])
+    if workspace["dataset"] is None or workspace["result"] is None:
+        raise HTTPException(status_code=404, detail="No analysed dataset found in this workspace.")
+    return workspace
+
+
+@app.get("/api/current")
+def get_current_dataset(current_user: dict = Depends(get_current_user)):
+    return require_workspace(current_user)["result"]
 
 
 @app.get("/api/demo")
-def demo():
+def demo(current_user: dict = Depends(get_current_user)):
+    workspace = load_user_workspace(current_user["id"])
     try:
-        # Always reload the original demo dataset
-        return analyse(get_sample_data())
-
+        data, findings, result = analyse(get_sample_data(), {})
+        result["file_name"] = "ledgermind_demo.csv"
+        workspace.update({
+            "dataset": data, "findings": findings, "result": result,
+            "reviews": {}, "investigation_logs": {},
+            "file_name": "ledgermind_demo.csv"
+        })
+        save_user_workspace(current_user["id"], workspace)
+        return result
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Demo analysis failed: {str(error)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Demo analysis failed: {error}")
 
-
-# ============================================================
-# UPLOAD AND ANALYSE
-# ============================================================
 
 @app.post("/api/analyse")
 async def upload_and_analyse(
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user)
 ):
-
-    global reviews
-
     filename = file.filename or ""
-
     extension = Path(filename).suffix.lower()
-
     if extension not in [".csv", ".xlsx", ".xls"]:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Only CSV, XLSX and XLS files are supported."
-        )
+        raise HTTPException(status_code=400, detail="Only CSV, XLSX and XLS files are supported.")
 
     try:
-
         contents = await file.read()
-
-        if extension == ".csv":
-
-            dataframe = pd.read_csv(
-                io.BytesIO(contents)
-            )
-
-        else:
-
-            dataframe = pd.read_excel(
-                io.BytesIO(contents)
-            )
-
-        previous_reviews = reviews.copy()
-
-        reviews = {}
-
-        try:
-
-            result = analyse(dataframe)
-
-        except Exception:
-
-            reviews = previous_reviews
-
-            raise
-
+        dataframe = (
+            pd.read_csv(io.BytesIO(contents))
+            if extension == ".csv"
+            else pd.read_excel(io.BytesIO(contents))
+        )
+        data, findings, result = analyse(dataframe, {})
         result["file_name"] = filename
-
-        CURRENT_RESULT["file_name"] = filename
-
-        persist_application_state()
-
+        workspace = {
+            "dataset": data, "findings": findings, "result": result,
+            "reviews": {}, "investigation_logs": {}, "file_name": filename
+        }
+        save_user_workspace(current_user["id"], workspace)
         return result
-
     except ValueError as error:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
-        )
-
+        raise HTTPException(status_code=400, detail=str(error))
     except HTTPException:
-
         raise
-
     except Exception as error:
+        raise HTTPException(status_code=500, detail=f"Could not process uploaded file: {error}")
 
-        raise HTTPException(
-            status_code=500,
-            detail=f"Could not process uploaded file: {str(error)}"
-        )
-
-
-# ============================================================
-# TRANSACTION RECORDS
-# ============================================================
 
 @app.get("/api/records")
 def get_records(
     offset: int = Query(0, ge=0),
     limit: int = Query(8, ge=1, le=500),
-    search: Optional[str] = None
+    search: Optional[str] = None,
+    current_user: dict = Depends(get_current_user)
 ):
-
-    global CURRENT_DATA
-
-    if CURRENT_DATA is None:
-
-        analyse(get_sample_data())
-
-    data = CURRENT_DATA.copy()
-
+    data = require_workspace(current_user)["dataset"].copy()
     if search:
-
-        search_value = search.strip().lower()
-
+        term = search.strip().lower()
         mask = data.astype(str).apply(
-            lambda column: column.str.lower().str.contains(
-                search_value,
-                na=False,
-                regex=False
-            )
+            lambda column: column.str.lower().str.contains(term, na=False, regex=False)
         ).any(axis=1)
-
         data = data[mask]
-
-    total = len(data)
-
-    page = data.iloc[
-        offset:offset + limit
-    ]
-
     return {
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "records": safe_records(page),
+        "total": len(data), "offset": offset, "limit": limit,
+        "records": safe_records(data.iloc[offset:offset + limit]),
         "columns": list(data.columns)
     }
 
 
-# ============================================================
-# FINDINGS
-# ============================================================
-
 @app.get("/api/findings")
-def get_findings():
+def get_findings(current_user: dict = Depends(get_current_user)):
+    findings = require_workspace(current_user)["findings"]
+    return {"total": len(findings), "findings": findings}
 
-    return {
-        "total": len(CURRENT_FINDINGS),
-        "findings": CURRENT_FINDINGS
-    }
-
-
-# ============================================================
-# INVESTIGATION DETAIL, RELATED RECORDS AND NOTES
-# ============================================================
 
 @app.get("/api/findings/{finding_id}")
-def get_finding_detail(finding_id: str):
-    return build_investigation_detail(finding_id)
+def get_finding_detail(finding_id: str, current_user: dict = Depends(get_current_user)):
+    return build_investigation_detail(require_workspace(current_user), finding_id)
 
 
 class InvestigationNoteCreate(BaseModel):
@@ -981,95 +1409,87 @@ class InvestigationNoteCreate(BaseModel):
 
 
 @app.post("/api/findings/{finding_id}/notes")
-def add_investigation_note(finding_id: str, payload: InvestigationNoteCreate):
-    get_finding_or_404(finding_id)
+def add_investigation_note(
+    finding_id: str,
+    payload: InvestigationNoteCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    workspace = require_workspace(current_user)
+    get_finding_or_404(workspace, finding_id)
     note = payload.note.strip()
-
     if not note:
         raise HTTPException(status_code=400, detail="Note cannot be empty.")
     if len(note) > 2000:
         raise HTTPException(status_code=400, detail="Note must be 2,000 characters or fewer.")
-
-    append_investigation_event(finding_id, "Analyst note", note)
-    persist_application_state()
-
+    append_investigation_event(workspace, finding_id, "Analyst note", note)
+    save_user_workspace(current_user["id"], workspace)
     return {
         "message": "Investigation note saved.",
         "finding_id": finding_id,
-        "history": investigation_logs.get(finding_id, [])
+        "history": workspace["investigation_logs"].get(finding_id, [])
     }
 
 
-# ============================================================
-# INVESTIGATION STATUS
-# ============================================================
-
 class FindingStatusUpdate(BaseModel):
-
     status: str
 
 
 @app.patch("/api/findings/{finding_id}/status")
 def update_finding_status(
     finding_id: str,
-    update: FindingStatusUpdate
+    update: FindingStatusUpdate,
+    current_user: dict = Depends(get_current_user)
 ):
+    workspace = require_workspace(current_user)
+    allowed = ["Open", "Under Review", "Resolved", "Escalated", "False Positive"]
+    if update.status not in allowed:
+        raise HTTPException(status_code=400, detail="Invalid status. Allowed statuses: " + ", ".join(allowed))
 
-    global CURRENT_FINDINGS
-    global CURRENT_RESULT
-
-    allowed_statuses = [
-        "Open",
-        "Under Review",
-        "Resolved",
-        "Escalated",
-        "False Positive"
-    ]
-
-    if update.status not in allowed_statuses:
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Invalid status. Allowed statuses: "
-                + ", ".join(allowed_statuses)
-            )
-        )
-
-    finding_exists = any(
-        finding["id"] == finding_id
-        for finding in CURRENT_FINDINGS
-    )
-
-    if not finding_exists:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Finding not found."
-        )
-
-    previous_status = next((item.get("status", "Open") for item in CURRENT_FINDINGS if item.get("id") == finding_id), "Open")
-    reviews[finding_id] = update.status
-    if previous_status != update.status:
-        append_investigation_event(finding_id, "Status changed", f"{previous_status} → {update.status}")
-
-    for finding in CURRENT_FINDINGS:
-
-        if finding["id"] == finding_id:
-
-            finding["status"] = update.status
-
-    if CURRENT_RESULT is not None:
-
-        CURRENT_RESULT["findings"] = CURRENT_FINDINGS
-
-    persist_application_state()
-
+    finding = get_finding_or_404(workspace, finding_id)
+    previous = finding.get("status", "Open")
+    workspace["reviews"][finding_id] = update.status
+    if previous != update.status:
+        append_investigation_event(workspace, finding_id, "Status changed", f"{previous} → {update.status}")
+    finding["status"] = update.status
+    workspace["result"]["findings"] = workspace["findings"]
+    save_user_workspace(current_user["id"], workspace)
     return {
         "message": "Investigation status updated successfully.",
         "finding_id": finding_id,
-        "status": update.status
+        "status": update.status,
+        "finding": finding
     }
+
+
+@app.post("/api/cyber/authentication/analyse")
+async def analyse_authentication_logs(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user)
+):
+    """Screen uploaded authentication logs for suspicious access patterns."""
+    filename = (file.filename or "").lower()
+    try:
+        content = await file.read()
+        if filename.endswith(".csv"):
+            frame = pd.read_csv(io.BytesIO(content))
+        elif filename.endswith((".xlsx", ".xls")):
+            frame = pd.read_excel(io.BytesIO(content))
+        else:
+            raise HTTPException(status_code=400, detail="Upload a CSV or Excel authentication log.")
+        findings = detect_authentication_risks(frame)
+        return {
+            "module": "identity_access_intelligence",
+            "records_analysed": int(len(frame)),
+            "findings_count": len(findings),
+            "findings": findings,
+            "disclaimer": "These are screening signals for human review, not proof of account compromise."
+        }
+    except HTTPException:
+        raise
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=f"Could not analyse authentication log: {error}")
 
 
 # ============================================================

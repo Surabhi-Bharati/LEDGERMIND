@@ -74,8 +74,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"]
 )
-
-
 # ============================================================
 # GLOBAL APPLICATION STATE
 # ============================================================
@@ -307,8 +305,8 @@ def set_session_cookie(response: Response, token: str):
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
+        secure=True,
+        samesite="none",
         max_age=SESSION_DURATION_DAYS * 24 * 60 * 60,
         path="/"
     )
@@ -528,11 +526,11 @@ def logout_user(
             )
 
     response.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax"
+    key=SESSION_COOKIE_NAME,
+    path="/",
+    httponly=True,
+    secure=True,
+    samesite="none"
     )
 
     return {"message": "Logged out successfully."}

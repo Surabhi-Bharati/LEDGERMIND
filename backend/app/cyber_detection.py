@@ -1,12 +1,5 @@
-"""Identity and access security screening for authentication event logs.
-
-This module produces review signals from supplied logs; it does not prove
-account compromise. Expected columns: timestamp, user_id, ip_address, event_type.
-"""
 from __future__ import annotations
 import pandas as pd
-
-
 def detect_authentication_risks(frame: pd.DataFrame) -> list[dict]:
     if frame is None or frame.empty:
         return []
